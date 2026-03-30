@@ -21,7 +21,8 @@ class SettingsTab(QWidget):
         default_output_dir: str,
         default_workers: int,
         default_resolution: int,
-        on_save: Callable[[str, str, int, int], None],
+        default_cookies_file: str,
+        on_save: Callable[[str, str, int, int, str], None],
     ) -> None:
         super().__init__()
         self.on_save = on_save
@@ -50,6 +51,13 @@ class SettingsTab(QWidget):
         index = self.resolution_input.findText(str(default_resolution))
         self.resolution_input.setCurrentIndex(index if index >= 0 else 2)
 
+        self.cookies_file_input = QLineEdit(default_cookies_file)
+        browse_cookies_btn = QPushButton("Browse")
+        browse_cookies_btn.clicked.connect(self._browse_cookies_file)
+        cookies_row = QHBoxLayout()
+        cookies_row.addWidget(self.cookies_file_input)
+        cookies_row.addWidget(browse_cookies_btn)
+
         save_btn = QPushButton("Save Settings")
         save_btn.clicked.connect(self._save)
 
@@ -58,6 +66,7 @@ class SettingsTab(QWidget):
         form.addRow("Output directory", output_row)
         form.addRow("Max workers", self.workers_input)
         form.addRow("Max video resolution", self.resolution_input)
+        form.addRow("YouTube cookies file (Netscape format)", cookies_row)
         form.addRow(save_btn)
 
     def _browse_download_dir(self) -> None:
@@ -70,10 +79,18 @@ class SettingsTab(QWidget):
         if selected:
             self.output_dir_input.setText(selected)
 
+    def _browse_cookies_file(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Select cookies file (Netscape format)", "", "Text files (*.txt);;All files (*)"
+        )
+        if selected:
+            self.cookies_file_input.setText(selected)
+
     def _save(self) -> None:
         self.on_save(
             self.download_dir_input.text().strip(),
             self.output_dir_input.text().strip(),
             self.workers_input.value(),
             int(self.resolution_input.currentText()),
+            self.cookies_file_input.text().strip(),
         )

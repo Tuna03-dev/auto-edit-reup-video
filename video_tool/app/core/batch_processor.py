@@ -22,9 +22,10 @@ class BatchProcessor:
         resolution: int,
         channel_limit: int,
         template_lookup: Callable[[str], dict | None],
+        cookies_file: str | None = None,
     ) -> None:
         self.queue_manager = queue_manager
-        self.downloader = Downloader(download_dir)
+        self.downloader = Downloader(download_dir, cookies_file=cookies_file)
         self.editor = Editor(output_dir)
         self.quality = quality
         self.resolution = resolution

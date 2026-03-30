@@ -6,5 +6,6 @@
   "audio_format": "m4a",
   "quality": "bestvideo+bestaudio/best",
   "limit_per_channel": 20,
-  "resolution": 1080
+  "resolution": 1080,
+  "cookies_file": ""
 }

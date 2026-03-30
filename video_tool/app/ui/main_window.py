@@ -50,11 +50,13 @@ class MainWindow(QMainWindow):
 
         self.queue_manager = QueueManager()
         self.layer_templates = LayerTemplateService(self.base_dir / "config" / "layer_templates.json")
-        self.probe_downloader = Downloader(self.base_dir / self.settings["download_dir"])
+        self.probe_downloader = Downloader(
+            self.base_dir / self.settings["download_dir"],
+            cookies_file=self.settings.get("cookies_file") or None,
+        )
         self.current_preview_item: MediaItem | None = None
         self.applied_template_by_url: dict[str, str] = {}
         self.applied_ratio_by_url: dict[str, str] = {}
-        self.export_ratio_override: str | None = None
         self.thread_pool = QThreadPool.globalInstance()
 
         self.setWindowTitle("Video Tool - YouTube/Douyin Downloader + Basic Editor")
@@ -76,7 +78,6 @@ class MainWindow(QMainWindow):
             on_load_templates=self.load_template_names,
             on_save_template=self.save_template,
             on_add_batch_apply=self.add_batch_apply_tasks,
-            on_export_ratio_changed=self.set_export_ratio_override,
         )
         self.layer_designer_tab = LayerDesignerTab(self.save_layout_template)
         self.batch_tab = BatchTab(self.add_batch_urls, self.start_queue)
@@ -85,6 +86,7 @@ class MainWindow(QMainWindow):
             default_output_dir=self.settings["output_dir"],
             default_workers=self.settings["max_workers"],
             default_resolution=int(self.settings["resolution"]),
+            default_cookies_file=self.settings.get("cookies_file", ""),
             on_save=self.save_settings,
         )
 
@@ -100,6 +102,14 @@ class MainWindow(QMainWindow):
         self.progress_bar = AppProgressBar()
         self.queue_table = QueueTable()
         self.preview_template_combo = QComboBox()
+        self.preview_ratio_combo = QComboBox()
+        self.preview_ratio_combo.addItem("Template default", "template")
+        self.preview_ratio_combo.addItem("9:16", "9:16")
+        self.preview_ratio_combo.addItem("16:9", "16:9")
+        self.preview_ratio_combo.addItem("1:1", "1:1")
+        self.preview_ratio_combo.addItem("4:5", "4:5")
+        self.preview_ratio_combo.addItem("19:6", "19:6")
+        self.preview_ratio_combo.currentIndexChanged.connect(self._update_preview_ratio)
         self.apply_preview_layer_btn = QPushButton("Apply Layer To Preview")
         self.render_preview_btn = QPushButton("Render Edited Video")
         self.apply_preview_layer_btn.clicked.connect(self.apply_layer_to_preview)
@@ -119,6 +129,8 @@ class MainWindow(QMainWindow):
         preview_apply_row = QHBoxLayout()
         preview_apply_row.addWidget(QLabel("Layer"))
         preview_apply_row.addWidget(self.preview_template_combo, 1)
+        preview_apply_row.addWidget(QLabel("Ratio"))
+        preview_apply_row.addWidget(self.preview_ratio_combo)
         preview_apply_row.addWidget(self.apply_preview_layer_btn)
         preview_apply_row.addWidget(self.render_preview_btn)
 
@@ -151,6 +163,7 @@ class MainWindow(QMainWindow):
         loaded.setdefault("quality", "bestvideo+bestaudio/best")
         loaded.setdefault("limit_per_channel", 20)
         loaded.setdefault("max_workers", 3)
+        loaded.setdefault("cookies_file", "")
         return loaded
 
     def save_settings(
@@ -159,12 +172,17 @@ class MainWindow(QMainWindow):
         output_dir: str,
         max_workers: int,
         resolution: int,
+        cookies_file: str,
     ) -> None:
         self.settings["download_dir"] = download_dir or "downloads"
         self.settings["output_dir"] = output_dir or "exports"
         self.settings["max_workers"] = max_workers
         self.settings["resolution"] = resolution
-        self.probe_downloader = Downloader(self.base_dir / self.settings["download_dir"])
+        self.settings["cookies_file"] = cookies_file or ""
+        self.probe_downloader = Downloader(
+            self.base_dir / self.settings["download_dir"],
+            cookies_file=cookies_file or None,
+        )
         self.settings_path.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
         self.statusBar().showMessage("Settings saved", 3000)
 
@@ -296,7 +314,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Template not found", 3000)
             return
 
-        ratio_to_apply = self.export_ratio_override or str(template.get("canvas_ratio", "")).strip() or None
+        ratio_to_apply = self._selected_preview_ratio() or str(template.get("canvas_ratio", "")).strip() or None
         self.preview.apply_template_overlay(template_name, template, canvas_ratio=ratio_to_apply)
         if self.current_preview_item and self.current_preview_item.source_url:
             source_url = self.current_preview_item.source_url
@@ -333,6 +351,15 @@ class MainWindow(QMainWindow):
         output_dir = self.base_dir / self.settings["output_dir"]
         self.statusBar().showMessage(f"Rendering started. Output folder: {output_dir}", 6000)
 
+    def _update_preview_ratio(self) -> None:
+        """Update preview overlay layout when ratio combo is changed."""
+        # Only update if there's an active template applied
+        if self.current_preview_item and self.current_preview_item.source_url:
+            source_url = self.current_preview_item.source_url
+            if source_url in self.applied_template_by_url:
+                # Re-apply the template with the new ratio
+                self.apply_layer_to_preview()
+
     def add_batch_apply_tasks(self, folder: str, template_name: str) -> None:
         source = Path(folder)
         if not source.exists() or not source.is_dir():
@@ -354,8 +381,9 @@ class MainWindow(QMainWindow):
                 "template_name": template_name,
                 "output": out_name,
             }
-            if self.export_ratio_override:
-                payload["canvas_ratio"] = self.export_ratio_override
+            ratio = self._selected_preview_ratio()
+            if ratio:
+                payload["canvas_ratio"] = ratio
             self.queue_manager.add_task(Task(task_type=TaskType.EDIT_APPLY_TEMPLATE, payload=payload))
             queued += 1
 
@@ -392,9 +420,9 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self.preview_template_combo.setCurrentIndex(index)
 
-    def set_export_ratio_override(self, ratio: str) -> None:
-        normalized = ratio.strip().lower()
-        self.export_ratio_override = None if normalized in ("", "template") else ratio
+    def _selected_preview_ratio(self) -> str | None:
+        value = str(self.preview_ratio_combo.currentData() or "").strip()
+        return None if value.lower() in ("", "template") else value
 
     def add_batch_urls(self, urls: list[str], limit: int) -> None:
         for url in urls:
@@ -416,6 +444,7 @@ class MainWindow(QMainWindow):
             resolution=int(self.settings["resolution"]),
             channel_limit=int(self.settings["limit_per_channel"]),
             template_lookup=self.layer_templates.get_template,
+            cookies_file=self.settings.get("cookies_file") or None,
         )
         worker = TaskWorker(processor)
         worker.signals.finished.connect(lambda: self.statusBar().showMessage("Queue completed", 5000))

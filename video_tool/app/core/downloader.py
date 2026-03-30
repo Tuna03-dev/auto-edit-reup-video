@@ -15,8 +15,9 @@ ProgressCallback = Callable[[int, str], None]
 
 
 class Downloader:
-    def __init__(self, output_dir: Path) -> None:
+    def __init__(self, output_dir: Path, cookies_file: str | None = None) -> None:
         self.output_dir = ensure_directory(output_dir)
+        self.cookies_file = cookies_file
 
     def download_url(
         self,
@@ -59,6 +60,9 @@ class Downloader:
             "ignoreerrors": True,
         }
 
+        if self.cookies_file:
+            ydl_opts["cookiefile"] = self.cookies_file
+
         if ffmpeg_path:
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
             ydl_opts["merge_output_format"] = "mp4"
@@ -84,6 +88,9 @@ class Downloader:
             "ignoreerrors": False,
             "format": self._build_preview_format_selector(resolution),
         }
+
+        if self.cookies_file:
+            opts["cookiefile"] = self.cookies_file
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -111,6 +118,9 @@ class Downloader:
             "ignoreerrors": True,
             "playlistend": limit,
         }
+
+        if self.cookies_file:
+            opts["cookiefile"] = self.cookies_file
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)

@@ -22,26 +22,15 @@ class EditTab(QWidget):
         on_load_templates: Callable[[], list[str]],
         on_save_template: Callable[[str, str, str, str, str], None],
         on_add_batch_apply: Callable[[str, str], None],
-        on_export_ratio_changed: Callable[[str], None],
     ) -> None:
         super().__init__()
         self.on_load_templates = on_load_templates
         self.on_save_template = on_save_template
         self.on_add_batch_apply = on_add_batch_apply
-        self.on_export_ratio_changed = on_export_ratio_changed
 
         root = QVBoxLayout(self)
 
         self.template_combo = QComboBox()
-
-        self.export_ratio_combo = QComboBox()
-        self.export_ratio_combo.addItem("Template default", "template")
-        self.export_ratio_combo.addItem("9:16", "9:16")
-        self.export_ratio_combo.addItem("16:9", "16:9")
-        self.export_ratio_combo.addItem("1:1", "1:1")
-        self.export_ratio_combo.addItem("4:5", "4:5")
-        self.export_ratio_combo.addItem("19:6", "19:6")
-        self.export_ratio_combo.currentIndexChanged.connect(self._emit_ratio_changed)
 
         refresh_btn = QPushButton("Refresh Templates")
         refresh_btn.clicked.connect(self._refresh_templates)
@@ -76,7 +65,6 @@ class EditTab(QWidget):
 
         template_form = QFormLayout()
         template_form.addRow(QLabel("Current template"), self.template_combo)
-        template_form.addRow(QLabel("Export ratio"), self.export_ratio_combo)
         template_form.addRow(refresh_btn)
         template_form.addRow(choose_layer_btn)
         template_form.addRow(QLabel("New template name"), self.new_template_name)
@@ -109,7 +97,6 @@ class EditTab(QWidget):
         root.addLayout(apply_form)
 
         self._refresh_templates()
-        self._emit_ratio_changed()
 
     def refresh_templates(self) -> None:
         self._refresh_templates()
@@ -172,7 +159,3 @@ class EditTab(QWidget):
         if not folder or not template_name:
             return
         self.on_add_batch_apply(folder, template_name)
-
-    def _emit_ratio_changed(self) -> None:
-        ratio = str(self.export_ratio_combo.currentData())
-        self.on_export_ratio_changed(ratio)

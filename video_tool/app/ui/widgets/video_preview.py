@@ -1,19 +1,11 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QUrl, Qt
+from PySide6.QtCore import QByteArray, QRect, QUrl, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSlider,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from app.models.media_item import MediaItem
 
@@ -25,6 +17,7 @@ class VideoPreview(QWidget):
         self._media_item: MediaItem | None = None
         self._thumbnail_pixmap: QPixmap | None = None
         self._active_canvas_ratio: str | None = None
+        self._overlay_text_items: list[tuple[QLabel, str]] = []
 
         self.network = QNetworkAccessManager(self)
         self.network.finished.connect(self._on_thumbnail_reply)
@@ -57,31 +50,6 @@ class VideoPreview(QWidget):
         self.video_widget.setStyleSheet("background-color: #0f1117; border-radius: 8px;")
         self.player.setVideoOutput(self.video_widget)
 
-        self.layer_banner_top = QLabel()
-        self.layer_banner_top.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.layer_banner_top.setStyleSheet(
-            "color: #ffffff; background-color: #2b3040;"
-            "padding: 6px 10px; border-radius: 6px; font-size: 13px;"
-        )
-        self.layer_banner_top.hide()
-
-        self.layer_banner_bottom = QLabel()
-        self.layer_banner_bottom.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.layer_banner_bottom.setStyleSheet(
-            "color: #ffffff; background-color: #2b3040;"
-            "padding: 6px 10px; border-radius: 6px; font-size: 13px;"
-        )
-        self.layer_banner_bottom.hide()
-
-        self.layer_box_hint = QLabel()
-        self.layer_box_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.layer_box_hint.setStyleSheet(
-            "color: #0b111f; background-color: #aab4cc;"
-            "padding: 4px 8px; border-radius: 6px; font-size: 12px;"
-        )
-        self.layer_box_hint.setText("Box layer active")
-        self.layer_box_hint.hide()
-
         self.poster = QLabel("Load URL and select a video to preview")
         self.poster.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.poster.setWordWrap(True)
@@ -106,30 +74,11 @@ class VideoPreview(QWidget):
         self.overlay_layer.setStyleSheet("background: transparent;")
         self.overlay_layer.raise_()
 
-        self.overlay_top = QLabel(self.overlay_layer)
-        self.overlay_top.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.overlay_top.setStyleSheet(
-            "color: white; background-color: rgba(0, 0, 0, 115);"
-            "padding: 6px 10px; border-radius: 6px; font-size: 14px;"
-        )
-        self.overlay_top.hide()
-
-        self.overlay_bottom = QLabel(self.overlay_layer)
-        self.overlay_bottom.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.overlay_bottom.setStyleSheet(
-            "color: white; background-color: rgba(0, 0, 0, 115);"
-            "padding: 6px 10px; border-radius: 6px; font-size: 14px;"
-        )
-        self.overlay_bottom.hide()
-
         self.overlay_box = QFrame(self.overlay_layer)
         self.overlay_box.setStyleSheet("background-color: rgba(0, 0, 0, 80);")
         self.overlay_box.hide()
 
         panel_layout.addWidget(self.media_stack)
-        panel_layout.addWidget(self.layer_banner_top)
-        panel_layout.addWidget(self.layer_box_hint)
-        panel_layout.addWidget(self.layer_banner_bottom)
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
@@ -209,63 +158,48 @@ class VideoPreview(QWidget):
         if auto_play:
             self.player.play()
 
-    def apply_template_overlay(
-        self,
-        template_name: str,
-        template: dict,
-        canvas_ratio: str | None = None,
-    ) -> None:
+    def apply_template_overlay(self, template_name: str, template: dict, canvas_ratio: str | None = None) -> None:
         self.clear_template_overlay()
-
         self._active_canvas_ratio = canvas_ratio or str(template.get("canvas_ratio", "")).strip() or None
 
         layers = template.get("layers", []) if isinstance(template, dict) else []
-        top_text = ""
-        bottom_text = ""
-        draw_box = False
-
         for layer in layers:
             if not isinstance(layer, dict):
                 continue
             layer_type = str(layer.get("type", "")).lower()
-            position = str(layer.get("position", "")).lower()
+            position = str(layer.get("position", "top-left")).lower()
+
             if layer_type == "text":
                 text = str(layer.get("text", "")).strip()
                 if not text:
                     continue
-                if "bottom" in position:
-                    bottom_text = text
-                else:
-                    top_text = text
+                label = QLabel(text, self.overlay_layer)
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setStyleSheet(
+                    "color: white; background-color: rgba(0, 0, 0, 115);"
+                    "padding: 6px 10px; border-radius: 6px; font-size: 14px;"
+                )
+                label.show()
+                self._overlay_text_items.append((label, position))
+
             if layer_type == "box":
-                draw_box = True
-
-        if top_text:
-            self.layer_banner_top.setText(top_text)
-            self.layer_banner_top.show()
-            self.overlay_top.setText(top_text)
-            self.overlay_top.show()
-
-        if bottom_text:
-            self.layer_banner_bottom.setText(bottom_text)
-            self.layer_banner_bottom.show()
-            self.overlay_bottom.setText(bottom_text)
-            self.overlay_bottom.show()
-
-        if draw_box:
-            self.layer_box_hint.show()
-            self.overlay_box.show()
+                self.overlay_box.show()
 
         self._layout_overlays()
-
-        self.meta_label.setText(self.meta_label.text() + f"\nActive layer: {template_name}")
+        
+        # Add ratio info to metadata
+        ratio_text = f" (Ratio: {self._active_canvas_ratio})" if self._active_canvas_ratio else ""
+        self.meta_label.setText(self.meta_label.text().split("\nActive layer:")[0] + f"\nActive layer: {template_name}{ratio_text}")
+        
+        # Force visual update
+        self.overlay_layer.update()
+        self.media_stack.update()
 
     def clear_template_overlay(self) -> None:
-        self.layer_banner_top.hide()
-        self.layer_banner_bottom.hide()
-        self.layer_box_hint.hide()
-        self.overlay_top.hide()
-        self.overlay_bottom.hide()
+        for label, _ in self._overlay_text_items:
+            label.hide()
+            label.deleteLater()
+        self._overlay_text_items.clear()
         self.overlay_box.hide()
 
     def _toggle_play(self) -> None:
@@ -336,49 +270,96 @@ class VideoPreview(QWidget):
         return f"{minutes:02d}:{seconds:02d}"
 
     def _update_time_label(self, position: int, duration: int) -> None:
-        self.time_label.setText(
-            f"{self._format_msec(position)} / {self._format_msec(duration)}"
-        )
+        self.time_label.setText(f"{self._format_msec(position)} / {self._format_msec(duration)}")
 
     def _layout_overlays(self) -> None:
         self.overlay_layer.setGeometry(self.media_stack.rect())
 
-        video_rect = self.video_widget.geometry()
-        if video_rect.width() <= 0 or video_rect.height() <= 0:
+        # Use poster rect if video is not playing, otherwise use video widget rect
+        if self.video_widget.isVisible():
+            content_rect = self.video_widget.geometry()
+        else:
+            content_rect = self.poster.geometry()
+            
+        if content_rect.width() <= 0 or content_rect.height() <= 0:
             return
 
-        canvas_rect = video_rect
-        if self._active_canvas_ratio:
-            ratio = self._ratio_to_float(self._active_canvas_ratio)
-            if ratio > 0:
-                current_ratio = video_rect.width() / max(1, video_rect.height())
-                if current_ratio > ratio:
-                    target_w = int(video_rect.height() * ratio)
-                    x = video_rect.x() + (video_rect.width() - target_w) // 2
-                    canvas_rect = video_rect.adjusted(x - video_rect.x(), 0, -(video_rect.width() - target_w) // 2, 0)
-                else:
-                    target_h = int(video_rect.width() / ratio)
-                    y = video_rect.y() + (video_rect.height() - target_h) // 2
-                    canvas_rect = video_rect.adjusted(0, y - video_rect.y(), 0, -(video_rect.height() - target_h) // 2)
-
+        canvas_rect = self._canvas_rect_for_ratio(content_rect, self._active_canvas_ratio)
         margin = 12
-        label_width = max(120, canvas_rect.width() - (margin * 2))
 
-        self.overlay_box.setGeometry(canvas_rect.x(), canvas_rect.y(), canvas_rect.width(), min(80, canvas_rect.height() // 3))
+        if self.overlay_box.isVisible():
+            self.overlay_box.setGeometry(
+                canvas_rect.x(),
+                canvas_rect.y(),
+                canvas_rect.width(),
+                min(80, canvas_rect.height() // 3),
+            )
 
-        self.overlay_top.setFixedWidth(label_width)
-        self.overlay_top.adjustSize()
-        self.overlay_top.move(
-            canvas_rect.x() + (canvas_rect.width() - self.overlay_top.width()) // 2,
-            canvas_rect.y() + margin,
-        )
+        for label, position in self._overlay_text_items:
+            label_width = max(120, canvas_rect.width() - (margin * 2))
+            label.setFixedWidth(label_width)
+            font_px = max(11, int(canvas_rect.height() * 0.05))
+            pad_px = max(3, int(canvas_rect.height() * 0.012))
+            radius_px = max(4, int(canvas_rect.height() * 0.01))
+            label.setStyleSheet(
+                "color: white; background-color: rgba(0, 0, 0, 115);"
+                f"padding: {pad_px}px {pad_px + 4}px; border-radius: {radius_px}px; font-size: {font_px}px;"
+            )
+            label.adjustSize()
 
-        self.overlay_bottom.setFixedWidth(label_width)
-        self.overlay_bottom.adjustSize()
-        self.overlay_bottom.move(
-            canvas_rect.x() + (canvas_rect.width() - self.overlay_bottom.width()) // 2,
-            canvas_rect.y() + max(margin, canvas_rect.height() - self.overlay_bottom.height() - margin),
-        )
+            x, y = self._label_xy(position, canvas_rect, label.width(), label.height(), margin)
+            label.move(x, y)
+
+    @staticmethod
+    def _label_xy(position: str, rect, label_w: int, label_h: int, margin: int) -> tuple[int, int]:
+        pos = position.lower()
+        if pos == "top-right":
+            return rect.x() + rect.width() - label_w - margin, rect.y() + margin
+        if pos == "bottom-left":
+            return rect.x() + margin, rect.y() + rect.height() - label_h - margin
+        if pos == "bottom-right":
+            return rect.x() + rect.width() - label_w - margin, rect.y() + rect.height() - label_h - margin
+        if pos == "top-center":
+            return rect.x() + (rect.width() - label_w) // 2, rect.y() + margin
+        if pos == "bottom-center":
+            return rect.x() + (rect.width() - label_w) // 2, rect.y() + rect.height() - label_h - margin
+        if pos == "center":
+            return rect.x() + (rect.width() - label_w) // 2, rect.y() + (rect.height() - label_h) // 2
+        return rect.x() + margin, rect.y() + margin
+
+    @staticmethod
+    def _canvas_rect_for_ratio(video_rect, ratio_text: str | None):
+        """Calculate the canvas rect with aspect ratio padding."""
+        if not ratio_text:
+            return video_rect
+        ratio = VideoPreview._ratio_to_float(ratio_text)
+        if ratio <= 0:
+            return video_rect
+
+        video_w = video_rect.width()
+        video_h = video_rect.height()
+        current_ratio = video_w / max(1, video_h)
+        
+        if current_ratio > ratio:
+            # Video is wider than target ratio - reduce width
+            target_w = int(video_h * ratio)
+            left_pad = (video_w - target_w) // 2
+            return QRect(
+                video_rect.x() + left_pad,
+                video_rect.y(),
+                target_w,
+                video_h,
+            )
+        else:
+            # Video is taller than target ratio - reduce height
+            target_h = int(video_w / ratio)
+            top_pad = (video_h - target_h) // 2
+            return QRect(
+                video_rect.x(),
+                video_rect.y() + top_pad,
+                video_w,
+                target_h,
+            )
 
     @staticmethod
     def _ratio_to_float(value: str) -> float:
