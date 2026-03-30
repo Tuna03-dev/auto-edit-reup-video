@@ -1,0 +1,57 @@
+{
+  "watermark_top_right": {
+    "name": "watermark_top_right",
+    "layers": [
+      {
+        "type": "text",
+        "text": "@your_channel",
+        "position": "top-right"
+      }
+    ]
+  },
+  "caption_bottom": {
+    "name": "caption_bottom",
+    "layers": [
+      {
+        "type": "text",
+        "text": "Your headline here",
+        "position": "bottom-left"
+      }
+    ]
+  },
+  "cinematic_box": {
+    "name": "cinematic_box",
+    "layers": [
+      {
+        "type": "box",
+        "position": "top-left"
+      }
+    ]
+  },
+  "layout_19x6_example": {
+    "name": "layout_19x6_example",
+    "canvas_ratio": "19:6",
+    "layers": [
+      {
+        "type": "text",
+        "text": "xin chao",
+        "position": "top-center"
+      },
+      {
+        "type": "text",
+        "text": "cam on",
+        "position": "bottom-center"
+      }
+    ]
+  },
+  "one": {
+    "name": "one",
+    "layers": [
+      {
+        "type": "text",
+        "position": "top-left",
+        "text": "1"
+      }
+    ]
+  }
+}
