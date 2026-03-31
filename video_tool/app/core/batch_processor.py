@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Callable
 
+from app.core.canvas_renderer import CanvasRenderer
 from app.core.downloader import Downloader
 from app.core.editor import Editor
 from app.core.queue_manager import QueueManager
 from app.models.task import TaskType
+from app.services.batch_layer_service import BatchLayerService
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +22,14 @@ class BatchProcessor:
         quality: str,
         resolution: int,
         channel_limit: int,
-        template_lookup: Callable[[str], dict | None],
+        template_lookup=None,
         cookies_file: str | None = None,
     ) -> None:
         self.queue_manager = queue_manager
         self.downloader = Downloader(download_dir, cookies_file=cookies_file)
         self.editor = Editor(output_dir)
+        self.canvas_renderer = CanvasRenderer(output_dir)
+        self.batch_layer_service = BatchLayerService(self.canvas_renderer)
         self.quality = quality
         self.resolution = resolution
         self.channel_limit = channel_limit
@@ -86,10 +89,12 @@ class BatchProcessor:
                 input_path = Path(str(task.payload["input"]))
                 output_name = str(task.payload["output"])
                 template_name = str(task.payload["template_name"])
-                template = self.template_lookup(template_name)
-                if not template:
-                    raise ValueError(f"Template not found: {template_name}")
+                template = self.template_lookup(template_name) if self.template_lookup else None
                 canvas_ratio = str(task.payload.get("canvas_ratio", "")).strip()
+                if not template and not canvas_ratio:
+                    raise ValueError(f"Template not found: {template_name}")
+                if not template:
+                    template = {}
                 if canvas_ratio:
                     template = dict(template)
                     template["canvas_ratio"] = canvas_ratio
@@ -100,10 +105,12 @@ class BatchProcessor:
                 source_url = str(task.payload["source_url"])
                 output_name = str(task.payload["output"])
                 template_name = str(task.payload["template_name"])
-                template = self.template_lookup(template_name)
-                if not template:
-                    raise ValueError(f"Template not found: {template_name}")
+                template = self.template_lookup(template_name) if self.template_lookup else None
                 canvas_ratio = str(task.payload.get("canvas_ratio", "")).strip()
+                if not template and not canvas_ratio:
+                    raise ValueError(f"Template not found: {template_name}")
+                if not template:
+                    template = {}
                 if canvas_ratio:
                     template = dict(template)
                     template["canvas_ratio"] = canvas_ratio
@@ -118,6 +125,40 @@ class BatchProcessor:
                     True,
                     f"Applied template from preview source: {template_name}",
                 )
+
+            elif task.task_type == TaskType.EDIT_RENDER_CANVAS:
+                input_path = str(task.payload["input"])
+                output_name = str(task.payload["output"])
+                preset_json = str(task.payload["canvas_state_json"])
+                index = int(task.payload.get("index") or 1)
+                source_title = str(task.payload.get("source_title") or Path(input_path).stem)
+                self.batch_layer_service.render_video_with_preset_json(
+                    source_video=input_path,
+                    preset_json=preset_json,
+                    output_name=output_name,
+                    index=index,
+                    token_values={"TITLE": source_title},
+                )
+                self.queue_manager.finish(task.id, True, "Rendered canvas preset")
+
+            elif task.task_type == TaskType.EDIT_RENDER_CANVAS_FROM_URL:
+                source_url = str(task.payload["source_url"])
+                output_name = str(task.payload["output"])
+                preset_json = str(task.payload["canvas_state_json"])
+                index = int(task.payload.get("index") or 1)
+                stream_url, resolved_title = self.downloader.resolve_playback_url(
+                    source_url,
+                    resolution=self.resolution,
+                )
+                source_title = str(task.payload.get("source_title") or resolved_title or "source_video")
+                self.batch_layer_service.render_video_with_preset_json(
+                    source_video=stream_url,
+                    preset_json=preset_json,
+                    output_name=output_name,
+                    index=index,
+                    token_values={"TITLE": source_title},
+                )
+                self.queue_manager.finish(task.id, True, "Rendered canvas preset from preview source")
 
             else:
                 self.queue_manager.finish(task.id, False, "Unsupported task type")

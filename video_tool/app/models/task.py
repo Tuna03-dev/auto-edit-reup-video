@@ -14,6 +14,8 @@ class TaskType(str, Enum):
     EDIT_MERGE = "edit_merge"
     EDIT_APPLY_TEMPLATE = "edit_apply_template"
     EDIT_APPLY_TEMPLATE_FROM_URL = "edit_apply_template_from_url"
+    EDIT_RENDER_CANVAS = "edit_render_canvas"
+    EDIT_RENDER_CANVAS_FROM_URL = "edit_render_canvas_from_url"
 
 
 class TaskStatus(str, Enum):

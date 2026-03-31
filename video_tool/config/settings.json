@@ -1,7 +1,7 @@
 {
   "download_dir": "downloads",
   "output_dir": "exports",
-  "max_workers": 3,
+  "max_workers": 12,
   "video_format": "mp4",
   "audio_format": "m4a",
   "quality": "bestvideo+bestaudio/best",

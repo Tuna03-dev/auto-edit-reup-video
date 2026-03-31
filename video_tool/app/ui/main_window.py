@@ -24,14 +24,14 @@ from PySide6.QtWidgets import (
 from app.core.batch_processor import BatchProcessor
 from app.core.downloader import Downloader
 from app.core.queue_manager import QueueManager
+from app.core.layer_model import CanvasState
+from app.core.preset_manager import PresetManager
 from app.models.media_item import MediaItem
 from app.models.task import Task, TaskType
-from app.services.layer_template_service import LayerTemplateService
 from app.services.platform_detector import Platform, detect_platform
 from app.ui.tabs.batch_tab import BatchTab
 from app.ui.tabs.download_tab import DownloadTab
-from app.ui.tabs.edit_tab import EditTab
-from app.ui.tabs.layer_designer_tab import LayerDesignerTab
+from app.ui.tabs.layer_editor_tab import LayerEditorTab
 from app.ui.tabs.settings_tab import SettingsTab
 from app.ui.widgets.progress_bar import AppProgressBar
 from app.ui.widgets.queue_table import QueueTable
@@ -49,14 +49,17 @@ class MainWindow(QMainWindow):
         self.settings = self._load_settings()
 
         self.queue_manager = QueueManager()
-        self.layer_templates = LayerTemplateService(self.base_dir / "config" / "layer_templates.json")
+        self.preset_manager = PresetManager(self.base_dir / "presets")
         self.probe_downloader = Downloader(
             self.base_dir / self.settings["download_dir"],
             cookies_file=self.settings.get("cookies_file") or None,
         )
         self.current_preview_item: MediaItem | None = None
-        self.applied_template_by_url: dict[str, str] = {}
         self.applied_ratio_by_url: dict[str, str] = {}
+        self.applied_canvas_state_by_url: dict[str, str] = {}
+        self._preview_local_cache_by_url: dict[str, Path] = {}
+        self._preview_fallback_in_progress = False
+        self._queue_workers_running = 0
         self.thread_pool = QThreadPool.globalInstance()
 
         self.setWindowTitle("Video Tool - YouTube/Douyin Downloader + Basic Editor")
@@ -74,12 +77,10 @@ class MainWindow(QMainWindow):
             on_preview_selected=self.preview_media_item,
             on_queue_selected=self.queue_selected_items,
         )
-        self.edit_tab = EditTab(
-            on_load_templates=self.load_template_names,
-            on_save_template=self.save_template,
-            on_add_batch_apply=self.add_batch_apply_tasks,
+        self.layer_editor_tab = LayerEditorTab(
+            on_save_preset=self.save_canvas_preset,
+            on_queue_batch_render=self.add_batch_canvas_tasks,
         )
-        self.layer_designer_tab = LayerDesignerTab(self.save_layout_template)
         self.batch_tab = BatchTab(self.add_batch_urls, self.start_queue)
         self.settings_tab = SettingsTab(
             default_download_dir=self.settings["download_dir"],
@@ -91,8 +92,7 @@ class MainWindow(QMainWindow):
         )
 
         self.tabs.addTab(self.download_tab, "Download")
-        self.tabs.addTab(self.edit_tab, "Edit")
-        self.tabs.addTab(self.layer_designer_tab, "Layer Designer")
+        self.tabs.addTab(self.layer_editor_tab, "Layer Editor")
         self.tabs.addTab(self.batch_tab, "Batch")
         self.tabs.addTab(self.settings_tab, "Settings")
 
@@ -101,18 +101,16 @@ class MainWindow(QMainWindow):
         self.preview = VideoPreview()
         self.progress_bar = AppProgressBar()
         self.queue_table = QueueTable()
-        self.preview_template_combo = QComboBox()
         self.preview_ratio_combo = QComboBox()
-        self.preview_ratio_combo.addItem("Template default", "template")
         self.preview_ratio_combo.addItem("9:16", "9:16")
         self.preview_ratio_combo.addItem("16:9", "16:9")
         self.preview_ratio_combo.addItem("1:1", "1:1")
         self.preview_ratio_combo.addItem("4:5", "4:5")
-        self.preview_ratio_combo.addItem("19:6", "19:6")
         self.preview_ratio_combo.currentIndexChanged.connect(self._update_preview_ratio)
+        self.preview.playback_error.connect(self._on_preview_playback_error)
         self.apply_preview_layer_btn = QPushButton("Apply Layer To Preview")
-        self.render_preview_btn = QPushButton("Render Edited Video")
         self.apply_preview_layer_btn.clicked.connect(self.apply_layer_to_preview)
+        self.render_preview_btn = QPushButton("Render Canvas")
         self.render_preview_btn.clicked.connect(self.render_preview_video)
         self.delete_task_btn = QPushButton("Delete Selected Task")
         self.clear_completed_btn = QPushButton("Clear Completed")
@@ -127,17 +125,15 @@ class MainWindow(QMainWindow):
         actions_row.addWidget(self.clear_completed_btn)
 
         preview_apply_row = QHBoxLayout()
-        preview_apply_row.addWidget(QLabel("Layer"))
-        preview_apply_row.addWidget(self.preview_template_combo, 1)
         preview_apply_row.addWidget(QLabel("Ratio"))
         preview_apply_row.addWidget(self.preview_ratio_combo)
         preview_apply_row.addWidget(self.apply_preview_layer_btn)
         preview_apply_row.addWidget(self.render_preview_btn)
 
-        right_layout.addWidget(self.preview)
+        right_layout.addWidget(self.preview, 4)
         right_layout.addLayout(preview_apply_row)
         right_layout.addWidget(self.progress_bar)
-        right_layout.addWidget(self.queue_table)
+        right_layout.addWidget(self.queue_table, 3)
         right_layout.addLayout(actions_row)
 
         splitter.addWidget(self.tabs)
@@ -152,8 +148,6 @@ class MainWindow(QMainWindow):
         events.task_started.connect(self._refresh_table)
         events.task_progress.connect(self._on_task_progress)
         events.task_finished.connect(self._on_task_finished)
-
-        self.refresh_template_controls()
 
     def _load_settings(self) -> dict:
         loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
@@ -210,8 +204,20 @@ class MainWindow(QMainWindow):
         return items
 
     def preview_media_item(self, item: MediaItem) -> None:
+        # Normalize URL to one concrete video so render won't inherit playlist context.
+        item.source_url = self._canonical_single_video_url(item.source_url)
         self.current_preview_item = item
         self.preview.show_item(item)
+        remembered_ratio = self.applied_ratio_by_url.get(item.source_url) if item.source_url else None
+        self.preview.set_preview_ratio(remembered_ratio or self._selected_preview_ratio())
+        remembered_state_json = self.applied_canvas_state_by_url.get(item.source_url) if item.source_url else None
+        if remembered_state_json:
+            try:
+                remembered_state = CanvasState.from_json(remembered_state_json)
+                self.preview.apply_canvas_state_overlay(remembered_state, canvas_ratio=remembered_ratio)
+            except Exception:
+                # Ignore invalid remembered overlay state and continue with stream preview.
+                pass
         self.statusBar().showMessage("Resolving stream for preview...", 2000)
         try:
             stream_url, _title = self.probe_downloader.resolve_playback_url(
@@ -225,29 +231,56 @@ class MainWindow(QMainWindow):
         self.preview.load_stream(stream_url, auto_play=True)
         self.statusBar().showMessage("Preview ready", 2000)
 
+    def _on_preview_playback_error(self, _error_text: str) -> None:
+        if self._preview_fallback_in_progress:
+            return
+        if not self.current_preview_item or not self.current_preview_item.source_url:
+            return
+
+        source_url = self.current_preview_item.source_url
+        cached_path = self._preview_local_cache_by_url.get(source_url)
+        if cached_path and cached_path.exists():
+            self.preview.load_file(cached_path, auto_play=True)
+            self.statusBar().showMessage("Using cached local preview", 3000)
+            return
+
+        self._preview_fallback_in_progress = True
+        self.statusBar().showMessage("Stream unstable. Downloading local preview...", 5000)
+        try:
+            preview_path = self.probe_downloader.download_preview_file(
+                source_url,
+                resolution=int(self.settings["resolution"]),
+                cache_dir=self.base_dir / self.settings["download_dir"] / "_preview_cache",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.statusBar().showMessage(f"Preview fallback failed: {exc}", 6000)
+        else:
+            self._preview_local_cache_by_url[source_url] = preview_path
+            self.preview.load_file(preview_path, auto_play=True)
+            self.statusBar().showMessage("Local preview ready", 3000)
+        finally:
+            self._preview_fallback_in_progress = False
+
     def queue_selected_items(self, items: list[MediaItem]) -> None:
+        ratio = self._selected_preview_ratio()
+        state = self.layer_editor_tab.state_with_ratio_override(ratio)
+        preset_json = state.to_json()
+
         queued = 0
-        for item in items:
+        for index, item in enumerate(items, start=1):
             if not item.source_url:
                 continue
-            template_name = self.applied_template_by_url.get(item.source_url)
-            if template_name:
-                canvas_ratio = self.applied_ratio_by_url.get(item.source_url)
-                output_name = f"{sanitize_filename(item.title)}_{template_name}.mp4"
-                payload = {
-                    "source_url": item.source_url,
-                    "template_name": template_name,
-                    "output": output_name,
-                }
-                if canvas_ratio:
-                    payload["canvas_ratio"] = canvas_ratio
-                self.queue_manager.add_task(
-                    Task(task_type=TaskType.EDIT_APPLY_TEMPLATE_FROM_URL, payload=payload)
-                )
-            else:
-                self.add_download_video_task(item.source_url)
+            output_name = f"{sanitize_filename(item.title)}_layered.mp4"
+            payload = {
+                "source_url": item.source_url,
+                "output": output_name,
+                "canvas_state_json": preset_json,
+                "index": index,
+                "source_title": item.title,
+            }
+            self.queue_manager.add_task(Task(task_type=TaskType.EDIT_RENDER_CANVAS_FROM_URL, payload=payload))
             queued += 1
-        self.statusBar().showMessage(f"Queued {queued} videos", 3000)
+        self.statusBar().showMessage(f"Queued {queued} videos for layered render", 3500)
 
     def add_trim_task(self, input_path: str, start: int, end: int, output: str) -> None:
         task = Task(
@@ -264,103 +297,90 @@ class MainWindow(QMainWindow):
         )
         self.queue_manager.add_task(task)
 
-    def load_template_names(self) -> list[str]:
-        return self.layer_templates.list_template_names()
-
-    def save_template(
-        self,
-        name: str,
-        layer_type: str,
-        position: str,
-        text_value: str,
-        image_path: str,
-    ) -> None:
-        try:
-            self.layer_templates.save_simple_template(
-                name=name,
-                layer_type=layer_type,
-                position=position,
-                text_value=text_value,
-                image_path=image_path,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.statusBar().showMessage(f"Save template failed: {exc}", 5000)
+    def render_preview_video(self) -> None:
+        if not self.current_preview_item:
+            self.statusBar().showMessage("Select a video in preview first", 3000)
             return
-        self.edit_tab.refresh_templates()
-        self.refresh_template_controls()
-        self.statusBar().showMessage("Template saved", 3000)
 
-    def add_apply_template_task(self, input_path: str, template_name: str, output_name: str) -> None:
+        source_url = self._canonical_single_video_url(self.current_preview_item.source_url)
+        self.current_preview_item.source_url = source_url
+        applied_state_json = self.applied_canvas_state_by_url.get(source_url)
+        if not applied_state_json:
+            self.statusBar().showMessage("Apply layer to preview first, then render", 4000)
+            return
+
+        canvas_ratio = self.applied_ratio_by_url.get(source_url) or self._selected_preview_ratio()
+        if not canvas_ratio:
+            self.statusBar().showMessage("Please choose a ratio before rendering", 3000)
+            return
+
+        output_name = f"{sanitize_filename(self.current_preview_item.title)}_canvas.mp4"
         payload = {
-            "input": input_path,
-            "template_name": template_name,
+            "source_url": source_url,
             "output": output_name,
+            "canvas_state_json": applied_state_json,
+            "source_title": self.current_preview_item.title,
         }
-        self.queue_manager.add_task(Task(task_type=TaskType.EDIT_APPLY_TEMPLATE, payload=payload))
-        self.statusBar().showMessage("Apply-layer task added", 3000)
+
+        # Render only the current preview item in an isolated queue so pending playlist tasks are not processed.
+        single_queue = QueueManager()
+        single_task = Task(task_type=TaskType.EDIT_RENDER_CANVAS_FROM_URL, payload=payload)
+        single_queue.add_task(single_task)
+        processor = BatchProcessor(
+            queue_manager=single_queue,
+            download_dir=self.base_dir / self.settings["download_dir"],
+            output_dir=self.base_dir / self.settings["output_dir"],
+            quality=self.settings["quality"],
+            resolution=int(self.settings["resolution"]),
+            channel_limit=int(self.settings["limit_per_channel"]),
+            cookies_file=self.settings.get("cookies_file") or None,
+        )
+        worker = TaskWorker(processor)
+
+        def _on_single_render_finished() -> None:
+            if single_task.status.value == "success":
+                output_path = (self.base_dir / self.settings["output_dir"] / output_name).resolve()
+                if output_path.exists():
+                    self.preview.load_file(output_path, auto_play=True)
+                self.statusBar().showMessage("Rendered current preview video", 5000)
+                return
+            self.statusBar().showMessage(f"Render failed: {single_task.message}", 7000)
+
+        worker.signals.finished.connect(_on_single_render_finished)
+        self.thread_pool.start(worker)
+        output_dir = self.base_dir / self.settings["output_dir"]
+        self.statusBar().showMessage(f"Rendering started. Output folder: {output_dir}", 6000)
 
     def apply_layer_to_preview(self) -> None:
         if not self.current_preview_item:
             self.statusBar().showMessage("Select a video in preview first", 3000)
             return
 
-        template_name = self.preview_template_combo.currentText().strip()
-        if not template_name:
-            self.statusBar().showMessage("Please choose a layer template", 3000)
-            return
-
-        template = self.layer_templates.get_template(template_name)
-        if not template:
-            self.statusBar().showMessage("Template not found", 3000)
-            return
-
-        ratio_to_apply = self._selected_preview_ratio() or str(template.get("canvas_ratio", "")).strip() or None
-        self.preview.apply_template_overlay(template_name, template, canvas_ratio=ratio_to_apply)
-        if self.current_preview_item and self.current_preview_item.source_url:
-            source_url = self.current_preview_item.source_url
-            self.applied_template_by_url[source_url] = template_name
-            if ratio_to_apply:
-                self.applied_ratio_by_url[source_url] = ratio_to_apply
-            elif source_url in self.applied_ratio_by_url:
-                del self.applied_ratio_by_url[source_url]
-        self.statusBar().showMessage("Layer applied to preview. Click 'Render Edited Video' to export.", 4000)
-
-    def render_preview_video(self) -> None:
-        if not self.current_preview_item:
-            self.statusBar().showMessage("Select a video in preview first", 3000)
-            return
-
         source_url = self.current_preview_item.source_url
-        template_name = self.applied_template_by_url.get(source_url)
-        if not template_name:
-            self.statusBar().showMessage("Apply a layer first before rendering", 3000)
+        canvas_ratio = self._selected_preview_ratio()
+        if not canvas_ratio:
+            self.statusBar().showMessage("Please choose a ratio before applying preview layer", 3000)
             return
 
-        canvas_ratio = self.applied_ratio_by_url.get(source_url)
-
-        output_name = f"{sanitize_filename(self.current_preview_item.title)}_{template_name}.mp4"
-        payload = {
-            "source_url": source_url,
-            "template_name": template_name,
-            "output": output_name,
-        }
-        if canvas_ratio:
-            payload["canvas_ratio"] = canvas_ratio
-        self.queue_manager.add_task(Task(task_type=TaskType.EDIT_APPLY_TEMPLATE_FROM_URL, payload=payload))
-        self.start_queue()
-        output_dir = self.base_dir / self.settings["output_dir"]
-        self.statusBar().showMessage(f"Rendering started. Output folder: {output_dir}", 6000)
+        state = self.layer_editor_tab.state_with_ratio_override(canvas_ratio)
+        self.applied_canvas_state_by_url[source_url] = state.to_json()
+        self.applied_ratio_by_url[source_url] = canvas_ratio
+        self.preview.apply_canvas_state_overlay(state, canvas_ratio=canvas_ratio)
+        self.statusBar().showMessage("Layer applied to preview. You can render this applied state now.", 4500)
 
     def _update_preview_ratio(self) -> None:
         """Update preview overlay layout when ratio combo is changed."""
-        # Only update if there's an active template applied
+        selected_ratio = self._selected_preview_ratio()
+        self.preview.set_preview_ratio(selected_ratio)
+
         if self.current_preview_item and self.current_preview_item.source_url:
             source_url = self.current_preview_item.source_url
-            if source_url in self.applied_template_by_url:
-                # Re-apply the template with the new ratio
-                self.apply_layer_to_preview()
+            if selected_ratio:
+                self.applied_ratio_by_url[source_url] = selected_ratio
+            elif source_url in self.applied_ratio_by_url:
+                del self.applied_ratio_by_url[source_url]
 
-    def add_batch_apply_tasks(self, folder: str, template_name: str) -> None:
+    def add_batch_canvas_tasks(self, folder: str, state: CanvasState) -> None:
         source = Path(folder)
         if not source.exists() or not source.is_dir():
             self.statusBar().showMessage("Batch folder not found", 4000)
@@ -374,55 +394,55 @@ class MainWindow(QMainWindow):
             return
 
         queued = 0
-        for file_path in files:
-            out_name = f"{file_path.stem}_{template_name}.mp4"
+        preset_json = state.to_json()
+        for idx, file_path in enumerate(files, start=1):
+            out_name = f"{file_path.stem}_layered.mp4"
             payload = {
                 "input": str(file_path),
-                "template_name": template_name,
                 "output": out_name,
+                "canvas_state_json": preset_json,
+                "index": idx,
+                "source_title": file_path.stem,
             }
-            ratio = self._selected_preview_ratio()
-            if ratio:
-                payload["canvas_ratio"] = ratio
-            self.queue_manager.add_task(Task(task_type=TaskType.EDIT_APPLY_TEMPLATE, payload=payload))
+            self.queue_manager.add_task(Task(task_type=TaskType.EDIT_RENDER_CANVAS, payload=payload))
             queued += 1
 
-        self.statusBar().showMessage(f"Added {queued} batch layer tasks", 4000)
+        self.statusBar().showMessage(f"Added {queued} batch canvas render tasks", 4000)
 
-    def save_layout_template(
-        self,
-        name: str,
-        canvas_ratio: str,
-        top_text: str,
-        bottom_text: str,
-    ) -> None:
+    def save_canvas_preset(self, state: CanvasState) -> str:
         try:
-            self.layer_templates.save_center_video_text_template(
-                name=name,
-                canvas_ratio=canvas_ratio,
-                top_text=top_text,
-                bottom_text=bottom_text,
-            )
+            state.preset_name = state.preset_name or "preset"
+            path = self.preset_manager.save_state(state.preset_name, state)
         except Exception as exc:  # noqa: BLE001
-            self.statusBar().showMessage(f"Save layout failed: {exc}", 5000)
-            return
-
-        self.edit_tab.refresh_templates()
-        self.refresh_template_controls()
-        self.statusBar().showMessage("Layout template saved", 3000)
-
-    def refresh_template_controls(self) -> None:
-        names = self.layer_templates.list_template_names()
-        current = self.preview_template_combo.currentText().strip()
-        self.preview_template_combo.clear()
-        self.preview_template_combo.addItems(names)
-        index = self.preview_template_combo.findText(current)
-        if index >= 0:
-            self.preview_template_combo.setCurrentIndex(index)
+            self.statusBar().showMessage(f"Save preset failed: {exc}", 5000)
+            return ""
+        self.statusBar().showMessage(f"Preset saved: {path.name}", 3000)
+        return str(path)
 
     def _selected_preview_ratio(self) -> str | None:
         value = str(self.preview_ratio_combo.currentData() or "").strip()
-        return None if value.lower() in ("", "template") else value
+        return None if value.lower() == "" else value
+
+    @staticmethod
+    def _canonical_single_video_url(url: str) -> str:
+        from urllib.parse import parse_qs, urlparse
+
+        if not url:
+            return url
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        if "youtube.com" in host:
+            query = parse_qs(parsed.query)
+            video_id = (query.get("v") or [""])[0].strip()
+            if video_id:
+                return f"https://www.youtube.com/watch?v={video_id}"
+            return url
+        if "youtu.be" in host:
+            video_id = parsed.path.strip("/")
+            if video_id:
+                return f"https://www.youtube.com/watch?v={video_id}"
+            return url
+        return url
 
     def add_batch_urls(self, urls: list[str], limit: int) -> None:
         for url in urls:
@@ -436,19 +456,39 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Unsupported URL: {url}", 4000)
 
     def start_queue(self) -> None:
-        processor = BatchProcessor(
-            queue_manager=self.queue_manager,
-            download_dir=self.base_dir / self.settings["download_dir"],
-            output_dir=self.base_dir / self.settings["output_dir"],
-            quality=self.settings["quality"],
-            resolution=int(self.settings["resolution"]),
-            channel_limit=int(self.settings["limit_per_channel"]),
-            template_lookup=self.layer_templates.get_template,
-            cookies_file=self.settings.get("cookies_file") or None,
-        )
-        worker = TaskWorker(processor)
-        worker.signals.finished.connect(lambda: self.statusBar().showMessage("Queue completed", 5000))
-        self.thread_pool.start(worker)
+        if self._queue_workers_running > 0:
+            self.statusBar().showMessage("Queue is already running", 3000)
+            return
+
+        pending = self.queue_manager.pending_count()
+        if pending <= 0:
+            self.statusBar().showMessage("No pending tasks in queue", 3000)
+            return
+
+        max_workers = max(1, int(self.settings.get("max_workers", 1)))
+        worker_count = min(max_workers, pending)
+        self._queue_workers_running = worker_count
+
+        for _ in range(worker_count):
+            processor = BatchProcessor(
+                queue_manager=self.queue_manager,
+                download_dir=self.base_dir / self.settings["download_dir"],
+                output_dir=self.base_dir / self.settings["output_dir"],
+                quality=self.settings["quality"],
+                resolution=int(self.settings["resolution"]),
+                channel_limit=int(self.settings["limit_per_channel"]),
+                cookies_file=self.settings.get("cookies_file") or None,
+            )
+            worker = TaskWorker(processor)
+            worker.signals.finished.connect(self._on_queue_worker_finished)
+            self.thread_pool.start(worker)
+
+        self.statusBar().showMessage(f"Queue started with {worker_count} parallel workers", 5000)
+
+    def _on_queue_worker_finished(self) -> None:
+        self._queue_workers_running = max(0, self._queue_workers_running - 1)
+        if self._queue_workers_running == 0:
+            self.statusBar().showMessage("Queue completed", 5000)
 
     def _refresh_table(self, _task_id: str) -> None:
         self.queue_table.set_tasks(self.queue_manager.tasks)
@@ -490,6 +530,20 @@ class MainWindow(QMainWindow):
 
     def _on_task_finished(self, task_id: str, success: bool, message: str) -> None:
         self.statusBar().showMessage(f"{task_id[:8]}: {message}", 5000)
+        task = next((item for item in self.queue_manager.tasks if item.id == task_id), None)
+        if success and task and task.task_type in {
+            TaskType.EDIT_RENDER_CANVAS,
+            TaskType.EDIT_RENDER_CANVAS_FROM_URL,
+        }:
+            output_name = str(task.payload.get("output") or "").strip()
+            if output_name:
+                output_path = (self.base_dir / self.settings["output_dir"] / output_name).resolve()
+                if output_path.exists():
+                    self.preview.load_file(output_path, auto_play=True)
+                    self.statusBar().showMessage(
+                        f"{task_id[:8]}: {message}. Preview updated with rendered video",
+                        6000,
+                    )
         self._refresh_table(task_id)
 
     def show_task_message_dialog(self, row: int, _column: int) -> None:

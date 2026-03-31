@@ -82,11 +82,13 @@ class Editor:
 
     def apply_template(self, input_path: Union[Path, str], template: dict, output_name: str) -> Path:
         output_path = self.output_dir / output_name
-        layers = template.get("layers", [])
+        # Temporary ratio-only mode: skip overlay layers to validate output geometry first.
+        layers: list[dict] = []
         input_arg = str(input_path)
         ffmpeg_bin = self._ffmpeg_bin()
 
-        if not layers:
+        canvas_ratio = str(template.get("canvas_ratio", "")).strip()
+        if not canvas_ratio:
             command = [
                 ffmpeg_bin,
                 "-y",
@@ -101,59 +103,28 @@ class Editor:
 
         command = [ffmpeg_bin, "-y", "-i", input_arg]
         filter_parts: list[str] = []
-        current_label = "[0:v]"
-        image_stream_index = 1
+        current_label = "[vnorm]"
 
-        canvas_ratio = str(template.get("canvas_ratio", "")).strip()
-        if canvas_ratio:
-            ratio_float = self._ratio_to_float(canvas_ratio)
-            if ratio_float > 0:
-                padded_label = "[vbase]"
-                filter_parts.append(
-                    f"{current_label}pad="
-                    f"w='if(gte(iw/ih,{ratio_float}),iw,ih*{ratio_float})':"
-                    f"h='if(gte(iw/ih,{ratio_float}),iw/{ratio_float},ih)':"
-                    "x='(ow-iw)/2':y='(oh-ih)/2':color=black"
-                    f"{padded_label}"
-                )
-                current_label = padded_label
+        # x264 requires even dimensions; normalize first so all later filters are safe.
+        filter_parts.append("[0:v]scale=w='trunc(iw/2)*2':h='trunc(ih/2)*2'[vnorm]")
 
-        for index, layer in enumerate(layers):
-            layer_type = str(layer.get("type", "")).lower()
-            position = str(layer.get("position", "top-left"))
-            next_label = f"[v{index}]"
+        ratio_float = self._ratio_to_float(canvas_ratio)
+        if ratio_float <= 0:
+            raise ValueError("Invalid canvas ratio")
 
-            if layer_type == "text":
-                text_value = self._escape_text(str(layer.get("text", "")))
-                x_expr, y_expr = self._drawtext_xy(position)
-                filter_parts.append(
-                    f"{current_label}drawtext=text='{text_value}':"
-                    "fontcolor=white:fontsize=40:box=1:boxcolor=black@0.45:boxborderw=12:"
-                    f"x={x_expr}:y={y_expr}{next_label}"
-                )
-                current_label = next_label
-                continue
-
-            if layer_type == "box":
-                filter_parts.append(
-                    f"{current_label}drawbox=x=0:y=0:w=iw:h=80:color=black@0.25:t=fill{next_label}"
-                )
-                current_label = next_label
-                continue
-
-            if layer_type == "image":
-                image_path = str(layer.get("path", "")).strip()
-                if not image_path:
-                    continue
-                command.extend(["-i", image_path])
-                x_expr, y_expr = self._overlay_xy(position)
-                scaled_label = f"[img{index}]"
-                filter_parts.append(f"[{image_stream_index}:v]scale=220:-1{scaled_label}")
-                filter_parts.append(
-                    f"{current_label}{scaled_label}overlay=x={x_expr}:y={y_expr}{next_label}"
-                )
-                current_label = next_label
-                image_stream_index += 1
+        padded_label = "[vbase]"
+        padded_sar_label = "[vbasesar]"
+        canvas_w = f"trunc(if(gte(iw/ih,{ratio_float}),iw,ih*{ratio_float})/2)*2"
+        canvas_h = f"trunc(if(gte(iw/ih,{ratio_float}),iw/{ratio_float},ih)/2)*2"
+        # Match preview behavior: fit full source into target canvas ratio, no crop, no stretch.
+        filter_parts.append(
+            f"{current_label}pad=w='{canvas_w}':h='{canvas_h}':"
+            "x='(ow-iw)/2':y='(oh-ih)/2':color=black"
+            f"{padded_label}"
+        )
+        filter_parts.append(f"{padded_label}setsar=1{padded_sar_label}")
+        padded_label = padded_sar_label
+        current_label = padded_label
 
         if not filter_parts:
             command.extend(["-c", "copy", str(output_path)])
@@ -174,6 +145,8 @@ class Editor:
                 "veryfast",
                 "-crf",
                 "20",
+                "-pix_fmt",
+                "yuv420p",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -226,3 +199,12 @@ class Editor:
             left, right = value.split(":", maxsplit=1)
             return float(left) / float(right)
         return float(value)
+
+    @staticmethod
+    def _drawtext_font_arg() -> str:
+        windows_font = Path("C:/Windows/Fonts/arial.ttf")
+        if windows_font.exists():
+            # FFmpeg drawtext requires escaping ':' in Windows paths.
+            escaped = str(windows_font).replace("\\", "/").replace(":", "\\:")
+            return f"fontfile='{escaped}':"
+        return ""

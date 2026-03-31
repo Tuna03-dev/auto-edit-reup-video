@@ -49,12 +49,16 @@ class DownloadTab(QWidget):
         preview_btn = QPushButton("Preview Selected")
         preview_btn.clicked.connect(self._preview_selected)
 
-        queue_btn = QPushButton("Queue Selected For Download")
+        queue_btn = QPushButton("Queue Selected With Layer")
         queue_btn.clicked.connect(self._queue_selected)
+
+        queue_all_btn = QPushButton("Queue All With Layer")
+        queue_all_btn.clicked.connect(self._queue_all)
 
         actions = QHBoxLayout()
         actions.addWidget(preview_btn)
         actions.addWidget(queue_btn)
+        actions.addWidget(queue_all_btn)
 
         form = QFormLayout()
         form.addRow(QLabel("URL"), self.url_input)
@@ -101,3 +105,7 @@ class DownloadTab(QWidget):
                 selected_items.append(item)
         if selected_items:
             self.on_queue_selected(selected_items)
+
+    def _queue_all(self) -> None:
+        if self.items:
+            self.on_queue_selected(self.items)
